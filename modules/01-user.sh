@@ -5,78 +5,71 @@
 #
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/../lib/common.sh"
-load_state
-require_root
+preflight
 
 hdr "Пользователь"
 ensure_user
 ensure_access
 
-USER_EXISTS=0
+new=1
 if id "$NEWUSER" &>/dev/null; then
-  USER_EXISTS=1
-  warn "Пользователь '$NEWUSER' уже существует."
-  confirm "Донастроить существующего (sudo/ключи/пароль)?" y || { err "Прервано."; exit 1; }
+  existing_user
+  new=0
+  confirm "Изменить существующего пользователя $NEWUSER?" n || skip
 fi
 
-ADD_SUDO=0
-confirm "Добавить в группу sudo?" y && ADD_SUDO=1
+admin=0
+confirm "Добавить в группу sudo?" n && admin=1
+password=0
+unset p1 p2
+p1="" p2=""
+if [[ $ACCESS != 2 ]]; then
+  password=1
+elif (( admin )); then
+  say "Для sudo нужен локальный пароль. Вход SSH останется по ключу."
+  password=1
+fi
+if (( password )); then
+  secret "Локальный пароль: " p1
+  secret "Повтор: " p2
+  [[ -n "$p1" && "$p1" == "$p2" ]] || die "Пароли пусты или не совпадают."
+fi
 
-# пароль
-PASSWORD=""
-if [[ $WANT_PASSWORD -eq 1 ]]; then
+keys=()
+if [[ $ACCESS != 1 ]]; then
   while :; do
-    read -rsp "Пароль: " p1 || true; echo
-    read -rsp "Повтор: " p2 || true; echo
-    [[ -z "$p1" ]]        && { warn "Пустой пароль не годится."; continue; }
-    [[ "$p1" != "$p2" ]]  && { warn "Не совпадает, ещё раз."; continue; }
-    PASSWORD="$p1"; break
+    ask "Публичный SSH-ключ (пусто — закончить): " key
+    [[ -n "$key" ]] || break
+    valid_key "$key" || die "Некорректный публичный ключ."
+    keys+=("$key")
   done
+  (( ${#keys[@]} )) || die "Нужен хотя бы один ключ."
 fi
 
-# ключи — минимум один, если выбран доступ по ключу
-declare -a KEYS=()
-if [[ $WANT_KEY -eq 1 ]]; then
-  say ""
-  say "Вставляй публичные ключи (ssh-ed25519 ... / ssh-rsa ...), по одному в строке."
-  say "Пустая строка — закончить ввод."
-  while :; do
-    read -rp "Ключ: " k || true
-    if [[ -z "$k" ]]; then
-      [[ ${#KEYS[@]} -eq 0 ]] && { warn "Нужен хотя бы один ключ."; continue; }
-      break
-    fi
-    if valid_key "$k"; then
-      KEYS+=("$k"); ok "принят (${#KEYS[@]})"
-    else
-      warn "Не похоже на публичный ключ — пропущен."
-    fi
-  done
-fi
-
-# ─── выполнение ──────────────────────────────────────────────────────────────
-hdr "Создание/настройка пользователя"
-if [[ $USER_EXISTS -eq 0 ]]; then
+if (( new )); then
   adduser --disabled-password --gecos "" "$NEWUSER"
-  ok "пользователь создан"
+  existing_user
 fi
-if [[ $WANT_PASSWORD -eq 1 ]]; then
-  echo "${NEWUSER}:${PASSWORD}" | chpasswd
-  ok "пароль установлен"
+if (( password )); then
+  printf '%s:%s\n' "$NEWUSER" "$p1" | chpasswd
+  unset p1 p2
 fi
-if [[ $ADD_SUDO -eq 1 ]]; then
-  usermod -aG sudo "$NEWUSER"
-  ok "добавлен в sudo"
+if (( ${#keys[@]} )); then
+  # Все операции с путями, контролируемыми владельцем, выполняются без root.
+  # shellcheck disable=SC2016  # Раскрытие в дочернем Bash.
+  printf '%s\n' "${keys[@]}" | as_user bash -eu -c '
+    umask 077
+    cd "$HOME"
+    mkdir -p .ssh
+    chmod 700 .ssh
+    cd .ssh
+    touch authorized_keys
+    chmod 600 authorized_keys
+    while IFS= read -r key; do
+      if ! grep -qxF -- "$key" authorized_keys; then
+        printf "\n%s\n" "$key" >> authorized_keys
+      fi
+    done'
 fi
-if [[ ${#KEYS[@]} -gt 0 ]]; then
-  HOME_DIR="$(getent passwd "$NEWUSER" | cut -d: -f6)"
-  install -d -m 700 -o "$NEWUSER" -g "$NEWUSER" "$HOME_DIR/.ssh"
-  AUTH="$HOME_DIR/.ssh/authorized_keys"
-  touch "$AUTH"
-  for k in "${KEYS[@]}"; do
-    grep -qxF "$k" "$AUTH" || printf '%s\n' "$k" >> "$AUTH"
-  done
-  chmod 600 "$AUTH"
-  chown "$NEWUSER:$NEWUSER" "$AUTH"
-  ok "ключей в authorized_keys: $(wc -l < "$AUTH")"
-fi
+if (( admin )); then usermod -aG sudo "$NEWUSER"; fi
+ok "Пользователь $NEWUSER настроен."

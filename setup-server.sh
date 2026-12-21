@@ -14,39 +14,46 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/lib/common.sh"
 require_root
-
-. /etc/os-release 2>/dev/null || true
-say "ОС: ${PRETTY_NAME:-неизвестно}"
-
-# общий файл состояния — модули делятся через него NEWUSER/ACCESS/SSH_PORT
-export SETUP_STATE
-SETUP_STATE="$(mktemp /tmp/setup-server.XXXXXX.env)"
-trap 'rm -f "$SETUP_STATE"' EXIT
-
-# собираем общие параметры один раз, чтобы модули не переспрашивали
-hdr "Общие параметры"
+require_ubuntu
+hdr "Ubuntu $VERSION_ID · общие параметры"
 ensure_user
 ensure_access
 
-# по очереди предлагаем шаги
-run_step() {                      # run_step <файл-модуля> <описание>
-  local mod="$1" desc="$2"
-  say ""
-  if confirm "Шаг: $desc — выполнить?" y; then
-    bash "$HERE/modules/$mod" || warn "шаг '$desc' завершился с ошибкой — продолжаю."
+# В дочерние процессы уходят только параметры, код из файла не загружается.
+result=$(mktemp)
+trap 'rm -f "$result"' EXIT
+done_steps=0
+skipped=0
+run_step() {
+  local mod="$1" desc="$2" rc
+  if ! confirm "Шаг: $desc — выполнить?" y; then
+    skipped=$((skipped+1))
+    return 0
+  fi
+  if SERVER_INIT_STEP=1 bash "$HERE/modules/$mod" 3>"$result"; then
+    if [[ $(<"$result") == skip ]]; then
+      skipped=$((skipped+1))
+      return 0
+    fi
+    if [[ $mod == 02-ssh.sh ]]; then
+      SSH_PORT=$(<"$result")
+      valid_port "$SSH_PORT" || die "Не подтверждён порт SSH."
+      export SSH_PORT
+    fi
+    done_steps=$((done_steps+1))
   else
-    say "  пропущено: $desc"
+    rc=$?
+    die "Сбой на шаге «$desc» (код $rc). Выполнено: $done_steps, пропущено: $skipped. Дальнейшие шаги остановлены."
   fi
 }
 
-run_step 01-user.sh     "пользователь (sudo / пароль / ключи)"
-run_step 02-ssh.sh      "харденинг SSH"
-run_step 03-fail2ban.sh "fail2ban"
+run_step 01-user.sh     "пользователь"
+run_step 02-ssh.sh      "настройка SSH"
+run_step 03-fail2ban.sh "Fail2ban"
 run_step 04-docker.sh   "Docker"
-run_step 05-packages.sh "дополнительные пакеты"
-run_step 06-project.sh  "проект из git"
-run_step 07-ssl.sh      "SSL-сертификат (Let's Encrypt)"
-run_step 08-proxy.sh    "прокси-туннель через VLESS (клиент Xray)"
+run_step 05-packages.sh "пакеты"
+run_step 06-project.sh  "проект из Git"
+run_step 07-ssl.sh      "сертификат Let's Encrypt"
+run_step 08-proxy.sh    "клиент Xray"
 
-hdr "Готово"
-ok "Сервер настроен."
+ok "Выполнено: $done_steps, пропущено: $skipped."

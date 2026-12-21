@@ -9,21 +9,20 @@
 #
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/../lib/common.sh"
-load_state
-require_root
+preflight
 
 valid_domain() {
   [[ "$1" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$ ]]
 }
 
 hdr "SSL-сертификат (Let's Encrypt)"
-confirm "Выпустить SSL-сертификат на домен?" n || { say "Пропуск."; exit 0; }
+confirm "Выпустить SSL-сертификат на домен?" n || skip
 
 # домены (можно несколько: example.com www.example.com ...)
 declare -a DOMAINS=()
 say "Вводи домены по одному (example.com, www.example.com). Пустая строка — конец."
 while :; do
-  read -rp "Домен: " d || true
+  ask "Домен: " d
   if [[ -z "$d" ]]; then
     [[ ${#DOMAINS[@]} -eq 0 ]] && { warn "Нужен хотя бы один домен."; continue; }
     break
@@ -36,17 +35,18 @@ while :; do
 done
 
 # email для уведомлений об истечении
-read -rp "Email для Let's Encrypt (пусто — без email): " LE_EMAIL || true
+ask "Email для Let's Encrypt (пусто — без email): " LE_EMAIL
 
 # способ валидации/установки
 say ""
+m=""
 say "Способ выпуска:"
 say "  1) nginx      (certbot сам пропишет сертификат в конфиг nginx)"
 say "  2) apache     (certbot сам пропишет сертификат в конфиг apache)"
 say "  3) standalone (поднимет временный сервер на :80 — веб-сервер должен быть остановлен)"
 say "  4) webroot    (указать каталог, который уже отдаёт работающий веб-сервер)"
 while :; do
-  read -rp "Выбор [1-4]: " m || true
+  ask "Выбор [1-4]: " m
   case "$m" in
     1) METHOD=nginx;      break ;;
     2) METHOD=apache;     break ;;
@@ -59,42 +59,37 @@ done
 WEBROOT=""
 if [[ "$METHOD" == webroot ]]; then
   while :; do
-    read -rp "Каталог webroot (например /var/www/html): " WEBROOT || true
+    ask "Каталог webroot (например /var/www/html): " WEBROOT
     [[ -n "$WEBROOT" && -d "$WEBROOT" ]] && break
     warn "Каталог не существует."
   done
 fi
 
+STAGING=0
+say ""
+say "Пробный выпуск --dry-run использует staging, не устанавливает сертификат."
+confirm "Выполнить только пробный выпуск?" y && STAGING=1
+
 REDIRECT=0
-if [[ "$METHOD" == nginx || "$METHOD" == apache ]]; then
+if [[ $STAGING == 0 && ( $METHOD == nginx || $METHOD == apache ) ]]; then
   confirm "Включить редирект HTTP→HTTPS?" y && REDIRECT=1
 fi
 
-STAGING=0
-say ""
-say "Тестовый (staging) сертификат — из тестового окружения Let's Encrypt."
-say "  • не тратит боевые лимиты (5 неудач/час, 50 серт./неделю на домен);"
-say "  • браузеры ему НЕ доверяют (подписан тестовым CA) — будет ошибка в браузере;"
-say "  • годится, чтобы проверить, что DNS/порты/конфиг настроены верно,"
-say "    а потом перевыпустить боевой: certbot delete --cert-name <домен> и запустить без staging."
-say "Бери staging, если выпускаешь впервые и не уверен в DNS/портах. Иначе — нет."
-confirm "Сделать тестовый (staging) сертификат?" n && STAGING=1
-
 # ─── выполнение ──────────────────────────────────────────────────────────────
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y || true
+apt-get update -y -o APT::Update::Error-Mode=any
 case "$METHOD" in
-  nginx)  apt-get install -y certbot python3-certbot-nginx  ;;
-  apache) apt-get install -y certbot python3-certbot-apache ;;
-  *)      apt-get install -y certbot                        ;;
+  nginx)  apt-get install -y --no-remove certbot python3-certbot-nginx  ;;
+  apache) apt-get install -y --no-remove certbot python3-certbot-apache ;;
+  *)      apt-get install -y --no-remove certbot                        ;;
 esac
 
 # для nginx/apache плагин правит конфиг существующего сервера — предупредим, если его нет
 if [[ "$METHOD" == nginx  ]] && ! command -v nginx  >/dev/null 2>&1; then
-  warn "nginx не найден в системе — certbot не сможет прописать сертификат."
+  die "nginx не найден в системе — certbot не сможет прописать сертификат."
 fi
 if [[ "$METHOD" == apache ]] && ! command -v apache2 >/dev/null 2>&1; then
-  warn "apache2 не найден в системе — certbot не сможет прописать сертификат."
+  die "apache2 не найден в системе — certbot не сможет прописать сертификат."
 fi
 
 # собираем аргументы certbot
@@ -111,23 +106,21 @@ if [[ -n "$LE_EMAIL" ]]; then
 else
   ARGS+=(--register-unsafely-without-email)
 fi
-ARGS+=(--agree-tos -n --expand)
-if [[ "$METHOD" == nginx || "$METHOD" == apache ]]; then
-  (( REDIRECT )) && ARGS+=(--redirect) || ARGS+=(--no-redirect)
+ARGS+=(--agree-tos -n --expand --cert-name "${DOMAINS[0]}")
+if (( STAGING )); then
+  if [[ $METHOD == nginx || $METHOD == apache ]]; then ARGS=(certonly "${ARGS[@]}"); fi
+  ARGS+=(--dry-run)
 fi
-(( STAGING )) && ARGS+=(--staging)
-
-say ""
-ok "запуск: certbot ${ARGS[*]}"
-if certbot "${ARGS[@]}"; then
-  ok "сертификат выпущен для: ${DOMAINS[*]}"
-  if systemctl list-timers 'certbot*' --no-pager 2>/dev/null | grep -qi certbot; then
-    ok "автопродление: таймер certbot активен"
-  else
-    warn "проверь автопродление вручную: systemctl status certbot.timer"
-  fi
-  certbot certificates 2>/dev/null || true
+if [[ $STAGING == 0 && ( $METHOD == nginx || $METHOD == apache ) ]]; then
+  if (( REDIRECT )); then ARGS+=(--redirect); else ARGS+=(--no-redirect); fi
+fi
+certbot "${ARGS[@]}"
+if (( STAGING )); then
+  ok "Пробный выпуск успешен. Запусти повторно для установки."
 else
-  err "certbot завершился с ошибкой — сертификат не выпущен."
-  exit 1
+  ok "Сертификат для ${DOMAINS[*]} получен. Проверяю продление."
+  systemctl enable --now certbot.timer
+  systemctl is-active --quiet certbot.timer
+  certbot renew --dry-run --cert-name "${DOMAINS[0]}"
+  ok "Таймер и проверка продления прошли успешно."
 fi

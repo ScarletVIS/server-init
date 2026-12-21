@@ -1,95 +1,125 @@
 #!/usr/bin/env bash
-#
-# 02-ssh.sh — харденинг sshd: root-логин, парольная аутентификация,
-# AuthenticationMethods (пароль И ключ), смена порта. Drop-in именуется по юзеру.
-# Запуск отдельно:  sudo ./modules/02-ssh.sh
-#
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/../lib/common.sh"
-load_state
-require_root
-
-hdr "SSH"
-ensure_user
+preflight
+existing_user
 ensure_access
 
-DISABLE_ROOT=0
-confirm "Запретить вход под root по SSH?" y && DISABLE_ROOT=1
-
-# Парольную аутентификацию можно выключить, только если пароль не нужен для входа.
-DISABLE_PWAUTH=0
-if [[ $WANT_PASSWORD -eq 1 ]]; then
-  warn "Доступ по паролю выбран → PasswordAuthentication остаётся yes."
-else
-  confirm "Отключить парольную аутентификацию SSH (только ключи)?" y && DISABLE_PWAUTH=1
+case "$ACCESS" in
+  1) methods=password ;;
+  2) methods=publickey ;;
+  3) methods=publickey,password ;;
+esac
+if [[ $ACCESS != 1 ]]; then
+  as_user ssh-keygen -l -f "$HOME_DIR/.ssh/authorized_keys" >/dev/null ||
+    die "Нет читаемого authorized_keys с действительным ключом."
 fi
+if [[ $ACCESS != 2 ]]; then
+  [[ $(passwd -S "$NEWUSER" | awk '{print $2}') == P ]] || die "Нет активного пароля."
+fi
+command -v ss >/dev/null || die "Нужен iproute2."
+if compgen -G '/run/server-init-ssh.*/pending' >/dev/null; then
+  die "Незавершённый сеанс SSH. Дождись отката или проверь каталог /run/server-init-ssh.*."
+fi
+sshd -t
+config=/etc/ssh/sshd_config.d/00-server-init.conf
+[[ ! -L "$config" ]] || die "Конфиг — символическая ссылка."
+if [[ -f "$config" ]]; then
+  grep -qx '# server-init' "$config" || die "Чужой файл $config."
+fi
+if compgen -G '/etc/ssh/sshd_config.d/00-hardening-*.conf' >/dev/null; then
+  die "Обнаружены старые файлы 00-hardening-*.conf. См. миграцию в README."
+fi
+current=$(sshd -T | awk '$1=="port"{print $2}')
+if ! valid_port "$current" || ! listening "$current"; then
+  die "Нужен один действующий порт SSH."
+fi
+if [[ -z ${SSH_PORT:-} ]]; then
+  ask "Порт SSH [$current, r — случайный]: " SSH_PORT
+  SSH_PORT=${SSH_PORT:-$current}
+  if [[ $SSH_PORT == r ]]; then SSH_PORT=$(shuf -i 20000-60000 -n1); fi
+fi
+valid_port "$SSH_PORT" || die "Некорректный порт."
+if [[ $SSH_PORT != "$current" ]] && listening "$SSH_PORT"; then die "Порт занят."; fi
 
-# порт: из состояния, либо спросить (пусто = случайный, валидируем диапазон)
-if [[ -n "${SSH_PORT:-}" ]] && valid_port "$SSH_PORT"; then
-  ok "порт SSH из состояния: $SSH_PORT"
-else
-  while :; do
-    read -rp "Порт SSH [пусто = случайный]: " SSH_PORT || true
-    if [[ -z "$SSH_PORT" ]]; then
-      SSH_PORT="$(rand_port)"; ok "выбран случайный порт: $SSH_PORT"; break
-    fi
-    valid_port "$SSH_PORT" && break
-    warn "Порт должен быть числом в диапазоне 1..65535."
+disable=no
+if confirm "Запретить root по SSH для всего сервера?" n; then
+  disable=yes
+  id -nG "$NEWUSER" | tr ' ' '\n' | grep -qx sudo || die "Пользователь не состоит в sudo."
+  [[ $(passwd -S "$NEWUSER" | awk '{print $2}') == P ]] || die "Настрой локальный пароль sudo."
+fi
+say "Проверь доступ к консоли восстановления и открой TCP $SSH_PORT в сетевых фильтрах."
+say "Правило $methods будет действовать для $NEWUSER. Предыдущий управляемый файл заменится."
+confirm "Начать проверку с автоматическим откатом через 10 минут?" n || skip
+
+install -d -m 0755 /etc/ssh/sshd_config.d
+work=$(mktemp -d /run/server-init-ssh.XXXXXXXX)
+unit=server-init-ssh-${work##*.}
+tx="$work/transaction"
+install -m 0700 "$HERE/../lib/ssh-transaction.sh" "$tx"
+if systemctl is-active --quiet ssh.socket; then touch "$work/socket"; fi
+if [[ -f "$config" ]]; then cp -p "$config" "$work/original"; fi
+
+# Сначала добавить порт к прежней политике, сохранив старые правила и вход.
+if [[ $SSH_PORT != "$current" ]]; then
+  {
+    echo "Port $SSH_PORT"
+    if [[ -f "$config" ]]; then cat "$config"; else echo "Port $current"; fi
+  } > "$work/stage"
+fi
+{
+  echo '# server-init'
+  echo "Port $SSH_PORT"
+  if [[ $disable == yes ]]; then
+    echo 'PermitRootLogin no'
+  elif [[ -f "$config" ]] && grep -qx 'PermitRootLogin no' "$config"; then
+    echo 'PermitRootLogin no'
+  fi
+  # Сохраняем управляемые блоки остальных пользователей при повторном запуске.
+  if [[ -f "$config" ]]; then
+    awk -v user="$NEWUSER" '$1=="Match" {keep=($2=="User" && $3!=user)} keep' "$config"
+  fi
+  echo "Match User $NEWUSER"
+  echo "    AuthenticationMethods $methods"
+  echo "    PubkeyAuthentication yes"
+  if [[ $ACCESS == 2 ]]; then echo '    PasswordAuthentication no'; else echo '    PasswordAuthentication yes'; fi
+  echo '    KbdInteractiveAuthentication no'
+} > "$work/final"
+
+rollback() {
+  if [[ -f $work/pending ]]; then
+    err "Возвращаю предыдущие настройки SSH."
+    if ! "$tx" rollback; then err "Проверь консоль и $work. Таймер оставлен активным."; return; fi
+  fi
+  systemctl stop "$unit.timer" || warn "Проверь таймер $unit.timer."
+}
+systemd-run --unit="$unit" --on-active=10min --timer-property=AccuracySec=1s "$tx" rollback
+touch "$work/pending"
+trap rollback EXIT
+trap 'exit 1' HUP INT TERM
+say "Для немедленного отката из консоли: sudo $tx rollback"
+verify() {
+  local answer
+  for _ in {1..10}; do
+    if listening "$SSH_PORT"; then break; fi
+    sleep 1
   done
+  listening "$SSH_PORT" || die "Новый порт не слушается."
+  say "Не закрывай эту сессию. Из второго терминала: ssh -o ControlPath=none -p $SSH_PORT $NEWUSER@<сервер>"
+  if [[ $disable == yes ]]; then say "В новой сессии обязательно проверь sudo -k && sudo id -u (ожидается 0)."; fi
+  ask "После успешной проверки введи $NEWUSER@$SSH_PORT (иначе Enter для отката): " answer
+  [[ $answer == "$NEWUSER@$SSH_PORT" && -f $work/pending ]] || die "Вход не подтверждён."
+}
+
+if [[ -f $work/stage ]]; then
+  "$tx" stage "$NEWUSER" "$SSH_PORT"
+  listening "$current" || die "Прежний порт недоступен."
 fi
-save_state SSH_PORT "$SSH_PORT"
-
-# ─── выполнение ──────────────────────────────────────────────────────────────
-hdr "Настройка sshd"
-# Подвох облачных образов: drop-in'ы из sshd_config.d/*.conf читаются ПЕРВЫМИ,
-# sshd берёт первое найденное значение → 50-cloud-init.conf с
-# "PasswordAuthentication yes" перебивает основной конфиг.
-# Решение: наш drop-in с префиксом 00- выигрывает + гасим конфликты в чужих.
-DROPDIR=/etc/ssh/sshd_config.d
-OURFILE="$DROPDIR/00-hardening-${NEWUSER}.conf"
-install -d -m 755 "$DROPDIR"
-
-shopt -s nullglob
-for f in "$DROPDIR"/*.conf; do
-  [[ "$f" == "$OURFILE" ]] && continue
-  if grep -qiE '^\s*(PermitRootLogin|PasswordAuthentication|PubkeyAuthentication|AuthenticationMethods)\b' "$f"; then
-    cp -a "$f" "$f.bak.$(date +%s)"
-    sed -ri 's/^(\s*)(PermitRootLogin|PasswordAuthentication|PubkeyAuthentication|AuthenticationMethods)\b/\1# [grill] \2/I' "$f"
-    warn "поправлен $f (бэкап рядом)"
-  fi
-done
-shopt -u nullglob
-
-PRL=$( ((DISABLE_ROOT)) && echo no || echo prohibit-password )
-PWA=$( ((DISABLE_PWAUTH)) && echo no || echo yes )
-
-cat > "$OURFILE" <<EOF
-# Создано 02-ssh.sh $(date -Is) для пользователя $NEWUSER
-# Этот файл читается раньше остальных (префикс 00-) и имеет приоритет.
-PermitRootLogin $PRL
-PasswordAuthentication $PWA
-PubkeyAuthentication yes
-EOF
-# Доступ "пароль и ключ одновременно" → требуем ОБА фактора.
-[[ $REQUIRE_BOTH -eq 1 ]] && echo "AuthenticationMethods publickey,password" >> "$OURFILE"
-[[ "$SSH_PORT" != "22" ]] && echo "Port $SSH_PORT" >> "$OURFILE"
-chmod 644 "$OURFILE"
-ok "записан $OURFILE"
-
-if sshd -t; then
-  ok "sshd -t: синтаксис ок"
-  if [[ $DISABLE_PWAUTH -eq 1 || $REQUIRE_BOTH -eq 1 ]]; then
-    warn "Не закрывай текущую сессию — открой НОВЫЙ терминал и проверь вход"
-    warn "до перезапуска (понадобятся ключ$( ((REQUIRE_BOTH)) && printf ' И пароль' ))."
-  fi
-  if confirm "Перезапустить ssh сейчас?" y; then
-    systemctl restart ssh 2>/dev/null || systemctl restart sshd
-    ok "ssh перезапущен"
-  else
-    warn "Перезапусти вручную: systemctl restart ssh"
-  fi
-else
-  err "sshd -t показал ошибку — конфиг НЕ применён, ssh не трогаю."
-  exit 1
-fi
-say "Проверка входа:  ssh -p $SSH_PORT $NEWUSER@<IP>"
+verify
+"$tx" final "$NEWUSER" "$SSH_PORT" "$methods" "$disable"
+say "Применена новая политика. Проверь вход повторно."
+verify
+if [[ $SSH_PORT != "$current" ]] && listening "$current"; then die "Старый порт не закрылся."; fi
+"$tx" commit
+if [[ ${SERVER_INIT_STEP:-} == 1 ]]; then printf '%s\n' "$SSH_PORT" >&3; fi
+ok "SSH подтверждён на $SSH_PORT. Резервная копия до перезагрузки: $work"

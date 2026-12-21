@@ -5,10 +5,6 @@
 #   HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 #   source "$HERE/../lib/common.sh"
 #
-# Межмодульное состояние (NEWUSER, ACCESS, SSH_PORT) передаётся через файл,
-# путь к которому лежит в $SETUP_STATE (его выставляет оркестратор). При
-# самостоятельном запуске модуля переменная пуста — модуль просто спросит сам.
-
 set -euo pipefail
 
 # ─── оформление ──────────────────────────────────────────────────────────────
@@ -34,70 +30,74 @@ require_root() {
 confirm() {                       # confirm "Вопрос?" [y|n] -> код возврата
   local p="$1" d="${2:-y}" a hint="[Y/n]"
   [[ $d == n ]] && hint="[y/N]"
-  read -rp "$p $hint " a || true
+  ask "$p $hint " a
   a="${a:-$d}"
   [[ ${a,,} == y* ]]
 }
 
-valid_key() {                     # грубая проверка формата публичного ключа
-  [[ "$1" =~ ^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-[a-z0-9-]+|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)[[:space:]] ]]
+valid_key() {
+  [[ "$1" =~ ^(ssh-(rsa|ed25519)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]] ]] &&
+    printf '%s\n' "$1" | ssh-keygen -l -f - >/dev/null 2>&1
 }
 
-valid_port()     { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
-valid_username() { [[ "$1" =~ ^[a-z_][a-z0-9_-]*$ ]]; }
+valid_port()     { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
+valid_username() { [[ "$1" != root && "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
 
-rand_port() {                     # случайный высокий порт
-  if command -v shuf >/dev/null 2>&1; then
-    shuf -i 20000-60000 -n1
-  else
-    echo $(( (RANDOM % 40001) + 20000 ))
-  fi
+die() { err "$*"; exit 1; }
+skip() {
+  say "Пропуск."
+  if [[ ${SERVER_INIT_STEP:-} == 1 ]]; then echo skip >&3; fi
+  exit 0
 }
 
-# ─── межмодульное состояние ──────────────────────────────────────────────────
-load_state() {                    # подтянуть сохранённые значения, если есть
-  local f="${SETUP_STATE:-}"
-  [[ -n "$f" && -f "$f" ]] && source "$f"
-  return 0
-}
-save_state() {                    # save_state NAME VALUE — сохранить для других модулей
-  local f="${SETUP_STATE:-}"
-  export "$1=$2"
-  [[ -z "$f" ]] && return 0
-  printf '%s=%q\n' "$1" "$2" >> "$f"
+ask() {
+  read -rp "$1" "$2" || die "Ввод прерван. Действие отменено."
 }
 
-# ─── общие интерактивные шаги ────────────────────────────────────────────────
-ensure_user() {                   # NEWUSER из состояния/окружения или спросить
-  if [[ -n "${NEWUSER:-}" ]] && valid_username "$NEWUSER"; then
-    return
-  fi
-  while :; do
-    read -rp "Имя пользователя: " NEWUSER || true
-    valid_username "$NEWUSER" && break
-    warn "Имя должно начинаться с буквы/_ и содержать [a-z0-9_-]."
-  done
-  save_state NEWUSER "$NEWUSER"
+secret() {
+  IFS= read -rsp "$1" "$2" || die "Ввод прерван."
+  echo
 }
 
-# ACCESS (1|2|3) → WANT_PASSWORD / WANT_KEY / REQUIRE_BOTH
+require_ubuntu() {
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  [[ ${ID:-} == ubuntu && ${VERSION_ID:-} =~ ^(22|24|26)\.04$ ]] ||
+    die "Поддерживаются Ubuntu 22.04, 24.04 и 26.04 LTS."
+}
+
+preflight() {
+  require_root
+  require_ubuntu
+  # Конкурирующие модули не должны менять один и тот же конфиг.
+  exec 9>/run/server-init.lock
+  flock -n 9 || die "Другой модуль уже работает."
+}
+
+ensure_user() {
+  if [[ -z ${NEWUSER:-} ]]; then ask "Имя пользователя: " NEWUSER; fi
+  valid_username "$NEWUSER" || die "Укажи обычного пользователя (до 32 символов, без root)."
+  export NEWUSER
+}
+
+existing_user() {
+  ensure_user
+  local uid
+  uid=$(id -u "$NEWUSER") || die "Нет пользователя $NEWUSER."
+  (( uid >= 1000 && uid != 65534 )) || die "Системная учётная запись запрещена."
+  HOME_DIR=$(getent passwd "$NEWUSER" | cut -d: -f6)
+  [[ "$HOME_DIR" == /* && -d "$HOME_DIR" ]] || die "Нет домашнего каталога."
+}
+
+as_user() { runuser -u "$NEWUSER" -- env HOME="$HOME_DIR" "$@"; }
+
 ensure_access() {
-  if [[ ! "${ACCESS:-}" =~ ^[123]$ ]]; then
-    say "Тип доступа по SSH:"
-    say "  1) только пароль"
-    say "  2) только ключ"
-    say "  3) пароль и ключ одновременно (требуются оба)"
-    while :; do
-      read -rp "Выбор [1-3]: " ACCESS || true
-      [[ "$ACCESS" =~ ^[123]$ ]] && break
-      warn "Введи 1, 2 или 3."
-    done
-    save_state ACCESS "$ACCESS"
+  if [[ -z ${ACCESS:-} ]]; then
+    say "SSH для $NEWUSER: 1) пароль  2) ключ  3) ключ И пароль"
+    ask "Выбор [1-3]: " ACCESS
   fi
-  WANT_PASSWORD=0; WANT_KEY=0; REQUIRE_BOTH=0
-  case "$ACCESS" in
-    1) WANT_PASSWORD=1 ;;
-    2) WANT_KEY=1 ;;
-    3) WANT_PASSWORD=1; WANT_KEY=1; REQUIRE_BOTH=1 ;;
-  esac
+  [[ "$ACCESS" =~ ^[123]$ ]] || die "Неизвестный режим входа."
+  export ACCESS
 }
+
+listening() { ss -H -ltn "sport = :$1" | grep -q .; }

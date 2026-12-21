@@ -1,32 +1,18 @@
 #!/usr/bin/env bash
-#
-# 05-packages.sh — установка произвольных пакетов через apt.
-# Запуск отдельно:  sudo ./modules/05-packages.sh
-#   (можно сразу аргументами:  sudo ./modules/05-packages.sh make git htop)
-#
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/../lib/common.sh"
-load_state
-require_root
-
-hdr "Утилиты"
-EXTRA_PKGS="$*"
-if [[ -z "$EXTRA_PKGS" ]]; then
-  if confirm "Установить дополнительные пакеты через apt?" n; then
-    say "Впиши пакеты через пробел (например: make git htop curl wget)."
-    read -rp "Пакеты: " EXTRA_PKGS || true
-  fi
+preflight
+packages=("$@")
+line=""
+if (( $# == 0 )); then
+  ask "Имена пакетов через пробел (Enter — пропуск): " line
+  read -ra packages <<< "$line"
 fi
-EXTRA_PKGS="$(printf '%s' "$EXTRA_PKGS" | tr -s ' ' | sed 's/^ *//; s/ *$//')"
-[[ -z "$EXTRA_PKGS" ]] && { warn "ничего не указано — пропуск."; exit 0; }
-
-# ─── выполнение ──────────────────────────────────────────────────────────────
-ok "к установке: $EXTRA_PKGS"
+(( ${#packages[@]} )) || skip
+for package in "${packages[@]}"; do
+  [[ $package =~ ^[a-z0-9][a-z0-9.+-]*[a-z0-9.+]$ ]] || die "Некорректное имя пакета: $package"
+done
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y || true
-# shellcheck disable=SC2086
-if apt-get install -y $EXTRA_PKGS; then
-  ok "пакеты установлены: $EXTRA_PKGS"
-else
-  warn "часть пакетов не установилась — проверь имена: $EXTRA_PKGS"
-fi
+apt-get update -y -o APT::Update::Error-Mode=any
+apt-get install -y --no-remove "${packages[@]}"
+ok "Установлено: ${packages[*]}"
