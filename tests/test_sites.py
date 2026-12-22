@@ -182,7 +182,7 @@ http {{
             self.assertIn("listen 443 ssl;", text)
             site.path.write_text(text.replace("listen 80;", "listen 127.0.0.1:38080;")
                                      .replace("listen 443 ssl;", "listen 127.0.0.1:38443 ssl;"))
-        result = subprocess.run([NGINX, "-T", "-e", "stderr", "-p", self.root, "-c", conf],
+        result = subprocess.run([NGINX, "-T", "-p", self.root, "-c", conf],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("conflicting server name", result.stderr)
