@@ -34,11 +34,17 @@ def yes(prompt, default=False):
             return answer in ("y", "yes", "д", "да")
 
 
-def port(prompt, default, minimum=1):
-    value = input(f"{prompt} [{default}]: ").strip() or str(default)
-    if not re.fullmatch(r"[1-9][0-9]{0,4}", value) or not minimum <= int(value) <= 65535:
-        raise ValueError(f"Нужен порт от {minimum} до 65535.")
-    return int(value)
+def port(prompt, default, *, host=False):
+    while True:
+        value = input(f"{prompt} [{default}]: ").strip() or str(default)
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", value) or int(value) > 65535:
+            print("Нужен порт от 1 до 65535.")
+            continue
+        number = int(value)
+        if host and number in (80, 443):
+            print("Порты 80 и 443 на хосте нужны системному Nginx. Введи другой порт.")
+            continue
+        return number
 
 
 @dataclass
@@ -167,7 +173,7 @@ def collect():
                 if match:
                     site.backend = int(match.group(1))
         site.www = yes(f"Включить www.{domain} в сертификат этого сайта?", site.www)
-        site.backend = port("Локальный HTTP-порт приложения", site.backend, 1024)
+        site.backend = port("HTTP-порт приложения на хосте (127.0.0.1)", site.backend, host=True)
         if names.intersection(site.names) or any(s.backend == site.backend for s in sites):
             print("Домен, псевдоним или порт уже заняты. Введи сайт заново.")
             continue

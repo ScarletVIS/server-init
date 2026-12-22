@@ -147,9 +147,23 @@ class Sites(unittest.TestCase):
                    "b.example", "n", "9000", "b.example", "n", "9001", "n", ""]
         with patch("builtins.input", side_effect=answers):
             self.assertEqual([s.backend for s in sites.collect()], [9000, 9001])
-        with patch("builtins.input", side_effect=["a.example", "n", "443"]):
-            with self.assertRaises(ValueError):
-                sites.collect()
+
+    def test_existing_compose_on_port_81(self):
+        answers = [DOMAINS[0], "y", "81", "n", "", EMAIL, "192.0.2.10", "n", "y"]
+        with patch("builtins.input", side_effect=answers):
+            self.assertEqual(sites.main(), 0)
+        site = sites.Site(DOMAINS[0], 81, www=True)
+        config = site.path.read_text()
+        self.assertIn("server_name scarlet-forge.com www.scarlet-forge.com;", config)
+        self.assertIn("proxy_pass http://127.0.0.1:81;", config)
+        self.assertFalse(site.compose.exists())
+
+    def test_retry_invalid_and_reserved_host_ports_but_allow_container_80(self):
+        answers = ["a.example", "n", "abc", "0", "65536", "80", "443", "81",
+                   "y", "example/app:1", "80", ""]
+        with patch("builtins.input", side_effect=answers):
+            site, = sites.collect()
+        self.assertIn("127.0.0.1:81:80", site.compose_text())
 
     @unittest.skipUnless(NGINX and shutil.which("openssl"), "requires nginx and openssl")
     def test_nginx_parses_three_tls_vhosts(self):
