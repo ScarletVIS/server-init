@@ -29,6 +29,7 @@ class Modules(unittest.TestCase):
                 source = source.replace(prefix, str(box) + prefix)
             (box / path.relative_to(ROOT)).write_text(source)
         shutil.copy(ROOT / "lib/xray_config.py", box / "lib")
+        shutil.copy(ROOT / "lib/nginx_sites.py", box / "lib")
         (box / "lib/install-xray.sh").write_text("exit 0")
         proxy = box / "modules/08-proxy.sh"
         proxy.write_text(proxy.read_text().replace("/usr/local/lib/server-init-xray/v26.11.9/xray",
@@ -189,13 +190,19 @@ class Modules(unittest.TestCase):
         self.assertFalse(Path((self.box / "askpass").read_text().strip()).parent.exists())
         self.assertNotIn("fake-secret", self.calls())
 
+    def test_sites_wizard_cancel(self):
+        data = "y\n1\nexample.org\nn\n\nn\n\nadmin@example.org\n192.0.2.1\ny\nn\n"
+        output = self.invoke(7, data)
+        self.assertIn("server-init-example.org", output)
+        self.assertNotIn("apt-get", self.calls())
+
     def test_certbot(self):
-        self.invoke(7, "y\nexample.org\n\n\n3\ny\n")
+        self.invoke(7, "y\n2\nexample.org\n\n\n3\ny\n")
         self.assertIn("certbot certonly --standalone", self.calls())
         self.assertIn("--dry-run", self.calls())
         self.assertNotIn("renew", self.calls())
-        self.invoke(7, "y\nexample.org\n\n\n3\nn\n")
-        self.assertIn("certbot renew --dry-run --cert-name example.org", self.calls())
+        self.invoke(7, "y\n2\nexample.org\n\n\n3\nn\n")
+        self.assertIn("certbot renew --dry-run --no-random-sleep-on-renew --cert-name example.org", self.calls())
 
 
 class Xray(unittest.TestCase):

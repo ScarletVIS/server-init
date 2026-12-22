@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# 07-ssl.sh — выпуск SSL-сертификата Let's Encrypt (certbot) на домен.
+# 07-ssl.sh — отдельные сайты Nginx или один общий сертификат.
 # Режимы: nginx / apache / standalone / webroot. Автопродление certbot ставит
 # системным таймером сам. Запуск отдельно:  sudo ./modules/07-ssl.sh
 #
@@ -18,7 +18,17 @@ valid_domain() {
 hdr "SSL-сертификат (Let's Encrypt)"
 confirm "Выпустить SSL-сертификат на домен?" n || skip
 
-# домены (можно несколько: example.com www.example.com ...)
+say "1) Сайты на одном VPS — свой сертификат и конфиг Nginx для каждого домена"
+say "2) Один сертификат для всех введённых имён (nginx/apache/standalone/webroot)"
+mode=""
+ask "Режим [1]: " mode
+case "${mode:-1}" in
+  1) exec python3 -I "$HERE/../lib/nginx_sites.py" ;;
+  2) ;;
+  *) die "Нужен режим 1 или 2." ;;
+esac
+
+say "Этот режим объединяет имена в один сертификат."
 declare -a DOMAINS=()
 say "Вводи домены по одному (example.com, www.example.com). Пустая строка — конец."
 while :; do
@@ -27,6 +37,7 @@ while :; do
     [[ ${#DOMAINS[@]} -eq 0 ]] && { warn "Нужен хотя бы один домен."; continue; }
     break
   fi
+  d="${d,,}"
   if valid_domain "$d"; then
     DOMAINS+=("$d"); ok "принят (${#DOMAINS[@]})"
   else
@@ -121,6 +132,6 @@ else
   ok "Сертификат для ${DOMAINS[*]} получен. Проверяю продление."
   systemctl enable --now certbot.timer
   systemctl is-active --quiet certbot.timer
-  certbot renew --dry-run --cert-name "${DOMAINS[0]}"
+  certbot renew --dry-run --no-random-sleep-on-renew --cert-name "${DOMAINS[0]}"
   ok "Таймер и проверка продления прошли успешно."
 fi

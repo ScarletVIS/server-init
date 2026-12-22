@@ -53,7 +53,7 @@ run_step 03-fail2ban.sh "Fail2ban"
 run_step 04-docker.sh   "Docker"
 run_step 05-packages.sh "пакеты"
 run_step 06-project.sh  "проект из Git"
-run_step 07-ssl.sh      "сертификат Let's Encrypt"
+run_step 07-ssl.sh      "сайты Nginx и сертификаты Let's Encrypt"
 run_step 08-proxy.sh    "клиент Xray"
 
 ok "Выполнено: $done_steps, пропущено: $skipped."
